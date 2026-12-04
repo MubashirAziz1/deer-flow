@@ -1,0 +1,2 @@
+# Local runs hold transcript text, gold answers and model output.
+run_*/
