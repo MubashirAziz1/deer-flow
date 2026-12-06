@@ -14,6 +14,7 @@ Run from repo root with the project venv (needs a configured provider).
 """
 from __future__ import annotations
 
+import asyncio
 import argparse
 import copy
 import hashlib
@@ -25,15 +26,71 @@ from pathlib import Path
 
 from fixtures import load_transcript
 from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.messages import BaseMessage
+
+QUESTION_PROMPT = """You are building a factual recall exam from an AI-agent work session transcript.
+
+Write {n} questions that test SPECIFIC, VERIFIABLE facts from the transcript below: identifiers (PR numbers, file paths, error messages, commit subjects), decisions and their reasons, user instructions, and outcomes. Rules:
+- Every answer must appear literally in the transcript.
+- No questions about the system prompt or generic behavior.
+- Spread questions across the WHOLE span (early, middle, late).
+- Prefer facts that matter for continuing the work (what was decided, what failed, what the user asked for).
+
+Return STRICT JSON: a list of {{"q": "...", "gold": "...", "where": "<short quote locating the answer>"}}.
+"""
+
+def _call(system_prompt: str, user_prompt: str, max_tokens: int = 2000) -> str:
+    from deerflow.utils.oneshot_llm import run_oneshot_llm
+    from deerflow.config import get_app_config
+
+    app_config = get_app_config()
+    resp = asyncio.run(run_oneshot_llm(
+        system_instruction=system_prompt,
+        user_content = user_prompt,
+        run_name="questions-generation",
+        app_config= app_config
+    ))
+    # usage = getattr(resp, "usage", None)
+    # if usage is not None:
+    #     EVAL_USAGE["calls"] += 1
+    #     EVAL_USAGE["prompt_tokens"] += int(getattr(usage, "prompt_tokens", 0) or 0)
+    #     EVAL_USAGE["completion_tokens"] += int(getattr(usage, "completion_tokens", 0) or 0)
+    #     details = getattr(usage, "prompt_tokens_details", None)
+    #     EVAL_USAGE["cached_tokens"] += int(getattr(details, "cached_tokens", 0) or 0) if details else 0
+    # if hasattr(resp, "choices"):
+    #     return resp.choices[0].message.content or ""
+    return str(resp)
+
+def _extract_json(text: str):
+    m = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+    if m:
+        text = m.group(1)
+    start = min([i for i in (text.find("["), text.find("{")) if i >= 0], default=0)
+    return json.loads(text[start:])
 
 
+def serialize_for_exam(messages: list[BaseMessage], char_cap: int = 600_000) -> str:
+    _ROLE_NAMES = {"human": "user", "ai": "assistant", "tool": "tool"}
+    parts = []
+    for m in messages:
+        role = _ROLE_NAMES.get(m.type)
+        if role is None:  # system messages and anything else are skipped, as in the original
+            continue
+        c = m.content
+        if not c:
+            continue
+        parts.append(f"[{role}] {c}")
+    text = "\n\n".join(parts)
+    if len(text) > char_cap:
+        half = char_cap // 2
+        text = text[:half] + "\n\n...[middle elided for exam generation]...\n\n" + text[-half:]
+    return text
 
 def summarized_region(compressor_module, messages: list, force: bool = True) -> list:
     """Return the messages the configured middleware would summarize away.
 
     Calls ``_prepare_compaction`` from the DeerflowSummarizationMiddleware, which makes no LLM call. The
-    result is the region after the cutoff and after the rescue of system
-    messages.
+    result is the region after the cutoff and after the rescue of system messages.
     """
     prepared = compressor_module._prepare_compaction({"messages": messages}, force=force, runtime=None)
     if prepared is None:
@@ -48,14 +105,14 @@ def generate_questions(messages, n: int, cache_path: Path) -> list:
     from deerflow.agents.middlewares.summarization_middleware import create_summarization_middleware
 
     df_summarization_middleware = create_summarization_middleware(skip_memory_flush=True, archive_task_history=False)
-    if middleware is None:
+    if df_summarization_middleware  is None:
         raise RuntimeError("summarization is disabled in config.yaml, or no summary model could be built")
     region = summarized_region(df_summarization_middleware, messages)
-    # text = serialize_for_exam(region)
-    # raw = _call(QUESTION_PROMPT.format(n=n, transcript=text), max_tokens=4000)
-    # questions = _extract_json(raw)[:n]
-    # cache_path.parent.mkdir(parents=True, exist_ok=True)
-    # cache_path.write_text(json.dumps(questions, indent=1), encoding="utf-8")
+    text = serialize_for_exam(region)
+    raw = _call(QUESTION_PROMPT.format(n=n), text, max_tokens=4000)
+    questions = _extract_json(raw)[:n]
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps(questions, indent=1), encoding="utf-8")
     return questions
 
 def main():
@@ -63,6 +120,7 @@ def main():
     ap.add_argument("--transcript", required=True)
     ap.add_argument("--cap-tokens", type=int, default=500_000)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--questions", type=int, default=15)
     args = ap.parse_args()
 
     # LangChain messages, capped with the middleware's default token counter.
@@ -70,12 +128,12 @@ def main():
     out_dir = Path(args.out)
     tid = hashlib.md5(f"{args.transcript}@{args.cap_tokens}".encode(), usedforsecurity=False).hexdigest()[:10]
     qcache = out_dir / f"questions-{tid}.json"
-    summarized = summarized_region(messages)
+    questions = generate_questions(messages, 15, qcache)
     print(messages)
     print("--------------------------------")
-    print(summarized)
+    print(questions)
     #questions = generate_questions(messages, args.questions, qcache)
-    print(f"loaded {len(messages)} messages ({count_tokens_approximately(messages)} tokens) from {args.transcript}")
+    print(f"loaded {len(questions)} messages ({count_tokens_approximately(messages)} tokens) from {args.transcript}")
 
 
     # ap.add_argument("--policies", default="current+recovery",

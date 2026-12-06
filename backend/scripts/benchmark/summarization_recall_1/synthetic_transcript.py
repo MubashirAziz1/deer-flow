@@ -10,7 +10,7 @@ import random
 from pathlib import Path
 from typing import Any, Dict, List
 
-def synthetic_transcript(n_turns: int = 60, seed: int = 7) -> list[dict[str, Any]]:
+def synthetic_transcript(n_turns: int = 10, seed: int = 7) -> list[dict[str, Any]]:
     """Deterministic fake transcript with plantable facts for smoke tests.
 
     Every 10th turn plants a distinctive fact ("The deploy code for region
@@ -42,7 +42,7 @@ def synthetic_transcript(n_turns: int = 60, seed: int = 7) -> list[dict[str, Any
     return msgs
 
 
-def write_synthetic_transcript(path: Path, n_turns: int = 60, seed: int = 7) -> Path:
+def write_synthetic_transcript(path: Path, n_turns: int = 10, seed: int = 7) -> Path:
     """Generate the deterministic synthetic transcript and write it to ``path``."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -53,7 +53,7 @@ def write_synthetic_transcript(path: Path, n_turns: int = 60, seed: int = 7) -> 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Write the synthetic transcript to a JSON file.")
     ap.add_argument("--out", required=True, help="output path, e.g. runs/synthetic_transcript.json")
-    ap.add_argument("--turns", type=int, default=60)
+    ap.add_argument("--turns", type=int, default=10)
     ap.add_argument("--seed", type=int, default=7)
     a = ap.parse_args()
     print(f"wrote {write_synthetic_transcript(Path(a.out), a.turns, a.seed)}")
