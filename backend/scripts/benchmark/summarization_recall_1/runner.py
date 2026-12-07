@@ -20,16 +20,14 @@ import copy
 import hashlib
 import json
 import re
-import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
+import time
 
 from fixtures import load_transcript
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.messages import BaseMessage, HumanMessage
 
-from deerflow.agents.middlewares.durable_context_middleware import _render_durable_context_data
 
 
 QUESTION_PROMPT = """You are building a factual recall exam from an AI-agent work session transcript.
@@ -79,7 +77,7 @@ def _call(system_prompt: str, user_prompt: str, max_tokens: int = 2000) -> str:
     #     EVAL_USAGE["cached_tokens"] += int(getattr(details, "cached_tokens", 0) or 0) if details else 0
     # if hasattr(resp, "choices"):
     #     return resp.choices[0].message.content or ""
-    return str(resp)
+    return resp if isinstance(resp, str) else str(resp)
 
 def _extract_json(text: str):
     m = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
@@ -139,39 +137,57 @@ def generate_questions(messages, n: int, cache_path: Path) -> list:
     return questions
 
 
-def _summarize(messages: list) -> dict:
+def _summarize(messages: list) -> list:
+
+    from deerflow.agents.middlewares.summarization_middleware import create_summarization_middleware
+    from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages
 
     state = {"messages": list(messages), "summary_text": None}
     runtime = SimpleNamespace(context={"thread_id": "summarization-recall-bench", "user_id": "bench"})
-    
-    from deerflow.agents.middlewares.summarization_middleware import create_summarization_middleware
 
     df_summarization_middleware = create_summarization_middleware(skip_memory_flush=True, archive_task_history=False)
-    compaction = df_summarization_middleware.compact_state(state, runtime, force=True, raise_on_failure=True)
-    return compaction
+    result = df_summarization_middleware.compact_state(state, runtime, force=True, raise_on_failure=True)
 
-def summarize(messages: list, questions, cache_path: Path) -> dict:
+    messages = insert_after_leading_system_messages(
+        list(result.preserved_messages),
+        [HumanMessage(content=result.summary_text)],
+    )
+    return messages
+
+def run(messages: list, questions, cache_path: Path) -> dict:
     """ Pass the transcript through DeerFlowSummarizationMiddleware and return the compacted context. """
     if cache_path.exists():
         return json.loads(cache_path.read_text(encoding="utf-8"))
     
     before = copy.deepcopy(messages)
     t0 = time.time()
-    result = _summarize(messages)
+    compressed = _summarize(messages)
     elapsed = time.time() - t0
 
-    preserved = list(result.preserved_messages)
-    rendered_summary = _render_durable_context_data(result.summary_text, [], [])
-    compacted = {
-        "summary": result.summary_text,
-        "context": "\n\n".join(part for part in (rendered_summary, serialize_for_exam(preserved)) if part),
-        "summarized_messages": len(result.messages_to_summarize),
-        "preserved_messages": len(preserved),
-        "after_tokens": count_tokens_approximately([HumanMessage(content=rendered_summary), *preserved]),
+    context_text = serialize_for_exam(compressed, char_cap=900_000)
+    results = []
+    for qa in questions:
+        answer = _call(ANSWER_PROMPT.format(context=context_text), qa["q"], max_tokens=400)
+        verdict_raw = _call(JUDGE_PROMPT.format(question=qa["q"], gold=qa["gold"]), answer, max_tokens=300)
+        try:
+            verdict = _extract_json(verdict_raw)
+        except Exception:
+            verdict = {"score": 0, "why": f"judge parse failure: {verdict_raw[:100]}"}
+        entry = {"q": qa["q"], "gold": qa["gold"], "answer": answer, **verdict}
+        results.append(entry)
+
+    scored = [r["score"] for r in results]
+    summary = {
+        "before_tokens": count_tokens_approximately(before),
+        "after_tokens": count_tokens_approximately(compressed),
+        "after_msgs": len(compressed),
+        "compress_seconds": round(elapsed, 1),
+        "recall_pct": round(100 * sum(scored) / (2 * len(scored)), 1) if scored else 0.0,
+        "scores": scored,
     }
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(compacted, indent=1), encoding="utf-8")
-    return compacted
+    cache_path.write_text(json.dumps({"summary": summary, "results": results}, indent=1), encoding="utf-8")
+    return summary
 
 
 def score_arm(policy: str, context_text: str, questions: list, before_tokens: int, after_tokens: int, out_dir: Path) -> dict:
@@ -218,44 +234,14 @@ def main():
     print(f"loaded {len(messages)} messages ({before_tokens} tokens) from {args.transcript}; {len(questions)} questions")
 
     summaries = []
-     if args.also_uncompacted:
+    if args.also_uncompacted:
         # Control: the same questions answered from the full transcript, no compression.
         summaries.append(score_arm("uncompacted_control", serialize_for_exam(messages, char_cap=900_000), questions, before_tokens, before_tokens, out_dir))
 
-
-    # DeerFlow compaction: answer from the summary plus the preserved tail only.
-    compacted_context = compact(messages, questions, out_dir")
+    compacted_context = run(messages, questions, out_dir / f"compacted-{tid}.json")
     summaries.append(compacted_context)
-    
-    
-    summaries.append(score_arm("deerflow_summarization", compacted["context"], questions, before_tokens, compacted["after_tokens"], out_dir))
-
    
     (out_dir / f"scorecard-{tid}.json").write_text(json.dumps(summaries, indent=1), encoding="utf-8")
-
-
-
-
-    # ap.add_argument("--policies", default="current+recovery",
-    #                 help="comma-separated arms; <name>+recovery = production path (summary + one session_search round-trip). Bare <name> is closed-book, opt-in only.")
-    
-
-    # for name in args.policies.split(","):
-    #     name = name.strip()
-    #     with_recovery = name.endswith("+recovery")
-    #     base = name[:-len("+recovery")] if with_recovery else name
-    #     if base not in POLICIES:
-    #         print(f"unknown policy {base}, skipping"); continue
-    #     s = run_policy(base, POLICIES[base], messages, questions, out_dir,
-    #                    with_recovery=with_recovery)
-    #     summaries.append(s)
-    #     print(json.dumps(s, indent=1))
-
-    # (out_dir / "scorecard.json").write_text(json.dumps(summaries, indent=1), encoding="utf-8")
-    # (out_dir / "eval_usage.json").write_text(json.dumps(EVAL_USAGE, indent=1), encoding="utf-8")
-    # print(f"\nscorecard -> {out_dir}/scorecard.json")
-    # print(f"eval LLM usage (questions+answers+judge): {EVAL_USAGE}")
-
 
 if __name__ == "__main__":
     main()
