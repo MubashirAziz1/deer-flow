@@ -12,23 +12,22 @@ Pipeline per transcript:
 
 Run from repo root with the project venv (needs a configured provider).
 """
+
 from __future__ import annotations
 
-import asyncio
 import argparse
+import asyncio
 import copy
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
-import time
 
 from fixtures import load_transcript
-from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.messages import BaseMessage, HumanMessage
-
-
+from langchain_core.messages.utils import count_tokens_approximately
 
 QUESTION_PROMPT = """You are building a factual recall exam from an AI-agent work session transcript.
 
@@ -57,27 +56,17 @@ JUDGE_PROMPT = """Score this answer against the gold answer. Reply with STRICT J
 QUESTION: {question}
 GOLD: {gold} """
 
+
 def _call(system_prompt: str, user_prompt: str, max_tokens: int = 2000) -> str:
-    from deerflow.utils.oneshot_llm import run_oneshot_llm
+    
     from deerflow.config import get_app_config
+    from deerflow.utils.oneshot_llm import run_oneshot_llm
 
     app_config = get_app_config()
-    resp = asyncio.run(run_oneshot_llm(
-        system_instruction=system_prompt,
-        user_content = user_prompt,
-        run_name="questions-generation",
-        app_config= app_config
-    ))
-    # usage = getattr(resp, "usage", None)
-    # if usage is not None:
-    #     EVAL_USAGE["calls"] += 1
-    #     EVAL_USAGE["prompt_tokens"] += int(getattr(usage, "prompt_tokens", 0) or 0)
-    #     EVAL_USAGE["completion_tokens"] += int(getattr(usage, "completion_tokens", 0) or 0)
-    #     details = getattr(usage, "prompt_tokens_details", None)
-    #     EVAL_USAGE["cached_tokens"] += int(getattr(details, "cached_tokens", 0) or 0) if details else 0
-    # if hasattr(resp, "choices"):
-    #     return resp.choices[0].message.content or ""
+    resp = asyncio.run(run_oneshot_llm(system_instruction=system_prompt, user_content=user_prompt, run_name="questions-generation", app_config=app_config))
+
     return resp if isinstance(resp, str) else str(resp)
+
 
 def _extract_json(text: str):
     m = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
@@ -104,6 +93,7 @@ def serialize_for_exam(messages: list[BaseMessage], char_cap: int = 600_000) -> 
         text = text[:half] + "\n\n...[middle elided for exam generation]...\n\n" + text[-half:]
     return text
 
+
 def summarized_region(compressor_module, messages: list, force: bool = True) -> list:
     """Return the messages the configured middleware would summarize away.
 
@@ -125,9 +115,9 @@ def generate_questions(messages, n: int, cache_path: Path) -> list:
     from deerflow.agents.middlewares.summarization_middleware import create_summarization_middleware
 
     df_summarization_middleware = create_summarization_middleware(skip_memory_flush=True, archive_task_history=False)
-    if df_summarization_middleware  is None:
+    if df_summarization_middleware is None:
         raise RuntimeError("summarization is disabled in config.yaml, or no summary model could be built")
-    
+
     region = summarized_region(df_summarization_middleware, messages)
     text = serialize_for_exam(region)
     raw = _call(QUESTION_PROMPT.format(n=n), text, max_tokens=4000)
@@ -139,8 +129,8 @@ def generate_questions(messages, n: int, cache_path: Path) -> list:
 
 def _summarize(messages: list) -> list:
 
-    from deerflow.agents.middlewares.summarization_middleware import create_summarization_middleware
     from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages
+    from deerflow.agents.middlewares.summarization_middleware import create_summarization_middleware
 
     state = {"messages": list(messages), "summary_text": None}
     runtime = SimpleNamespace(context={"thread_id": "summarization-recall-bench", "user_id": "bench"})
@@ -154,17 +144,9 @@ def _summarize(messages: list) -> list:
     )
     return messages
 
-def run(messages: list, questions, cache_path: Path) -> dict:
-    """ Pass the transcript through DeerFlowSummarizationMiddleware and return the compacted context. """
-    if cache_path.exists():
-        return json.loads(cache_path.read_text(encoding="utf-8"))
-    
-    before = copy.deepcopy(messages)
-    t0 = time.time()
-    compressed = _summarize(messages)
-    elapsed = time.time() - t0
 
-    context_text = serialize_for_exam(compressed, char_cap=900_000)
+def answer_and_judge(context_text: str, questions: list) -> list[dict]:
+    """Answer every question from ``context_text`` alone, then grade it against gold."""
     results = []
     for qa in questions:
         answer = _call(ANSWER_PROMPT.format(context=context_text), qa["q"], max_tokens=400)
@@ -173,46 +155,105 @@ def run(messages: list, questions, cache_path: Path) -> dict:
             verdict = _extract_json(verdict_raw)
         except Exception:
             verdict = {"score": 0, "why": f"judge parse failure: {verdict_raw[:100]}"}
-        entry = {"q": qa["q"], "gold": qa["gold"], "answer": answer, **verdict}
-        results.append(entry)
+        results.append({"q": qa["q"], "gold": qa["gold"], "answer": answer, **verdict})
+    return results
 
+
+def _recall_pct(scored: list) -> float:
+    return round(100 * sum(scored) / (2 * len(scored)), 1) if scored else 0.0
+
+
+def _load_cached_summary(cache_path: Path) -> dict | None:
+    """Return the ``summary`` of a cached result file, so a rerun returns the same shape as a fresh run."""
+    if not cache_path.exists():
+        return None
+    return json.loads(cache_path.read_text(encoding="utf-8"))["summary"]
+
+
+def run(messages: list, questions, cache_path: Path) -> dict:
+    """Compact the transcript with DeerFlowSummarizationMiddleware, then answer and grade from the result.
+
+    Returns the ``summary`` dict, whether it was computed now or read from the cache.
+    """
+    cached = _load_cached_summary(cache_path)
+    if cached is not None:
+        return cached
+
+    before = copy.deepcopy(messages)
+    t0 = time.time()
+    compressed = _summarize(messages)
+    elapsed = time.time() - t0
+
+    context_text = serialize_for_exam(compressed, char_cap=900_000)
+    results = answer_and_judge(context_text, questions)
     scored = [r["score"] for r in results]
     summary = {
+        "policy": "compacted",
         "before_tokens": count_tokens_approximately(before),
         "after_tokens": count_tokens_approximately(compressed),
         "after_msgs": len(compressed),
         "compress_seconds": round(elapsed, 1),
-        "recall_pct": round(100 * sum(scored) / (2 * len(scored)), 1) if scored else 0.0,
+        "recall_pct": _recall_pct(scored),
         "scores": scored,
     }
+
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps({"summary": summary, "results": results}, indent=1), encoding="utf-8")
     return summary
 
 
-def score_arm(policy: str, context_text: str, questions: list, before_tokens: int, after_tokens: int, out_dir: Path) -> dict:
-    """Answer every question from ``context_text`` alone, judge it against gold and write ``<policy>.json``."""
-    results = []
-    for qa in questions:
-        answer = _call(ANSWER_PROMPT.format(context=context_text), qa["q"], max_tokens=400)
-        verdict_raw = _call(JUDGE_PROMPT.format(question=qa["q"], gold=qa["gold"]), answer, max_tokens=300)
-        try:
-            verdict = _extract_json(verdict_raw)
-        except Exception:
-            verdict = {"score": 0, "why": "judge parse failure"}
-        results.append({"q": qa["q"], "gold": qa["gold"], **verdict, "answer": answer})
+def run_uncompacted(messages: list, questions, cache_path: Path) -> dict:
+    """ Baseline: answer from the full, uncompacted transcript. """
+    cached = _load_cached_summary(cache_path)
+    if cached is not None:
+        return cached
+
+    context_text = serialize_for_exam(messages, char_cap=900_000)
+    results = answer_and_judge(context_text, questions)
     scored = [r["score"] for r in results]
+    tokens = count_tokens_approximately(messages)
     summary = {
-        "policy": policy,
-        "before_tokens": before_tokens,
-        "after_tokens": after_tokens,
-        "recall_pct": round(100 * sum(scored) / (2 * len(scored)), 1) if scored else 0.0,
+        "policy": "uncompacted",
+        "before_tokens": tokens,
+        "after_tokens": tokens,
+        "after_msgs": len(messages),
+        "recall_pct": _recall_pct(scored),
         "scores": scored,
     }
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"{policy}.json").write_text(json.dumps({"summary": summary, "results": results}, indent=1), encoding="utf-8")
-    print(json.dumps(summary, indent=1))
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps({"summary": summary, "results": results}, indent=1), encoding="utf-8")
     return summary
+
+
+def _fingerprint(*parts) -> str:
+    blob = json.dumps(parts, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:12]
+
+
+def cache_keys(transcript_path: str | Path, cap_tokens: int, n_questions: int) -> tuple[str, str, dict]:
+    """Return (questions key, results key, the non-secret inputs behind them).
+
+    The questions key covers everything that changes the exam: the transcript's
+    bytes, the cap, the question count, the question prompt, the summarization
+    config (it decides which messages are summarized away) and the default model
+    (it writes the questions). The results key adds the answer and judge prompts.
+    Any change to these makes a new cache file instead of reusing a stale one.
+    """
+    from deerflow.config import get_app_config
+
+    app_config = get_app_config()
+    default_model = app_config.models[0] if app_config.models else None
+    inputs = {
+        "transcript_sha256": hashlib.sha256(Path(transcript_path).read_bytes()).hexdigest(),
+        "cap_tokens": cap_tokens,
+        "n_questions": n_questions,
+        "summarization": app_config.summarization.model_dump(mode="json"),
+        "default_model": {"name": getattr(default_model, "name", None), "model": getattr(default_model, "model", None)},
+    }
+    qkey = _fingerprint(inputs, QUESTION_PROMPT)
+    rkey = _fingerprint(qkey, ANSWER_PROMPT, JUDGE_PROMPT)
+    return qkey, rkey, inputs
 
 
 def main():
@@ -227,21 +268,21 @@ def main():
     # LangChain messages, capped with the middleware's default token counter.
     messages = load_transcript(args.transcript, cap_tokens=args.cap_tokens)
     out_dir = Path(args.out)
-    tid = hashlib.md5(f"{args.transcript}@{args.cap_tokens}".encode(), usedforsecurity=False).hexdigest()[:10]
-    qcache = out_dir / f"questions-{tid}.json"
-    questions = generate_questions(messages, args.questions, qcache)
+    qkey, rkey, key_inputs = cache_keys(args.transcript, args.cap_tokens, args.questions)
+    questions = generate_questions(messages, args.questions, out_dir / f"questions-{qkey}.json")
     before_tokens = count_tokens_approximately(messages)
     print(f"loaded {len(messages)} messages ({before_tokens} tokens) from {args.transcript}; {len(questions)} questions")
 
     summaries = []
     if args.also_uncompacted:
-        # Control: the same questions answered from the full transcript, no compression.
-        summaries.append(score_arm("uncompacted_control", serialize_for_exam(messages, char_cap=900_000), questions, before_tokens, before_tokens, out_dir))
+        summaries.append(run_uncompacted(messages, questions, out_dir / f"uncompacted-{rkey}.json"))
+    summaries.append(run(messages, questions, out_dir / f"compacted-{rkey}.json"))
 
-    compacted_context = run(messages, questions, out_dir / f"compacted-{tid}.json")
-    summaries.append(compacted_context)
-   
-    (out_dir / f"scorecard-{tid}.json").write_text(json.dumps(summaries, indent=1), encoding="utf-8")
+    scorecard = {"questions_key": qkey, "results_key": rkey, "inputs": key_inputs, "policies": summaries}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"scorecard-{rkey}.json").write_text(json.dumps(scorecard, indent=1), encoding="utf-8")
+    print(json.dumps(summaries, indent=1))
+
 
 if __name__ == "__main__":
     main()

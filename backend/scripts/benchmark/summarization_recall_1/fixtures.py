@@ -18,11 +18,7 @@ def to_langchain_messages(raw_messages: list[Any]) -> list[BaseMessage]:
     """Convert stored messages to LangChain messages, strictly.
 
     Accepts OpenAI-style chat dicts, LangChain dicts (flat, ``messages_to_dict``
-    or constructor envelope) and LangChain messages, mixed. Extra fields such as
-    ``reasoning_content`` land in ``additional_kwargs``; ids, names and tool
-    ``status`` are kept. Messages without an id get a deterministic
-    ``msg-<index>`` id, because the summarization middleware reads
-    ``message.id``.
+    or constructor envelope) and LangChain messages, mixed.
     """
     out: list[BaseMessage] = []
     for i, raw in enumerate(raw_messages):
@@ -84,13 +80,8 @@ def to_langchain_messages(raw_messages: list[Any]) -> list[BaseMessage]:
 
 
 def load_transcript(path: str | Path, cap_tokens: int | None = None) -> list[BaseMessage]:
-    """Load a transcript JSON ({"messages": [...]} or a list) as LangChain messages.
-
-    The cap takes the chronological prefix, counted with
-    ``count_tokens_approximately``, then drops any tool batch whose results
-    were cut off (a parallel batch cut part-way included) so the input is
-    well-formed.
-    """
+    """ Load a transcript JSON ({"messages": [...]} or a list) as LangChain messages. """
+    
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     msgs = to_langchain_messages(data["messages"] if isinstance(data, dict) else data)
